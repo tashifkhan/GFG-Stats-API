@@ -214,7 +214,7 @@ def test_gfg_rate_limit_uses_oracle_and_falls_back_to_upstash(monkeypatch):
     upstash_client = upstash.client(monkeypatch)
 
     class FailingOracle:
-        async def ttl(self, key):
+        async def eval(self, *args):
             raise redis_exc.ConnectionError("oracle down")
 
     monkeypatch.setenv("ORACLE_REDIS_URL", "rediss://cache:secret@example.com:6380/0")
@@ -222,10 +222,10 @@ def test_gfg_rate_limit_uses_oracle_and_falls_back_to_upstash(monkeypatch):
     monkeypatch.setattr(cache, "get_redis", lambda: upstash_client)
 
     assert rate_limit._enabled() is True
-    res = asyncio.run(rate_limit.check_rate_limit("ip:gfg", 60, 60, "ip"))
+    res = asyncio.run(rate_limit.check_rate_limits([("ip:gfg", 60, "ip")], 60))
     assert res.allowed is True
     assert cache._oracle_in_cooldown() is True
-    assert any(cmd[0] == "INCR" for cmd in upstash.requests)
+    assert any(cmd[0] == "EVAL" for cmd in upstash.requests)
 
 
 def test_oracle_failure_logs_single_redacted_warning(monkeypatch, caplog):
