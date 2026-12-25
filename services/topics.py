@@ -36,6 +36,13 @@ _TAG_CACHE_MAX = 4096
 _CONCURRENCY = 10
 
 
+def _mark_partial() -> None:
+    """Some tags are missing, so the topic counts must not be cached."""
+    current = state.get()
+    if current:
+        current.meta["topics"] = {"status": "partial"}
+
+
 async def _fetch_topic_tags(slug: str) -> List[str]:
     """Return tags for one problem. Failures are transient and never cached."""
     if not slug:
@@ -52,23 +59,27 @@ async def _fetch_topic_tags(slug: str) -> List[str]:
                 timeout=min(settings.request_timeout, settings.topic_timeout),
             )
     except httpx.HTTPError:
+        _mark_partial()
         return []
 
-    if response.status_code != 200:
+    # A 404 is an answer: the problem is gone and has no tags.
+    if response.status_code not in (200, 404):
+        _mark_partial()
         return []
 
     try:
         payload: Dict[str, Any] = response.json()
     except ValueError:
-        return []
+        payload = None
 
     results = payload.get("results") if isinstance(payload, dict) else None
+    if response.status_code == 200 and not isinstance(results, dict):
+        _mark_partial()
+        return []
     tags = results.get("tags") if isinstance(results, dict) else None
     value = tags.get("topic_tags") if isinstance(tags, dict) else None
-    if not isinstance(value, list):
-        return []
-
-    cleaned = [tag for tag in value if isinstance(tag, str)]
+    # A problem without tags is a valid answer, so it is kept too.
+    cleaned = [tag for tag in value if isinstance(tag, str)] if isinstance(value, list) else []
     if len(_TAG_CACHE) >= _TAG_CACHE_MAX:
         _TAG_CACHE.pop(next(iter(_TAG_CACHE)))  # oldest first
     _TAG_CACHE[slug] = cleaned
@@ -98,9 +109,7 @@ async def build_topic_analysis(all_problems: List[Dict[str, Any]]) -> List[Topic
         await asyncio.gather(*tasks, return_exceptions=True)
         # Finished lookups are kept in _TAG_CACHE, so a retry gets further. Do
         # not let the empty list be cached as the user's real topics.
-        current = state.get()
-        if current:
-            current.meta["topics"] = {"status": "partial"}
+        _mark_partial()
         return []
 
     counts: Dict[str, int] = {}
