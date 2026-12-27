@@ -9,6 +9,7 @@ from core.middleware import CacheRateLimitMiddleware
 from core.deadline import RequestDeadlineMiddleware
 from models.exceptions import http_exception_handler
 from routes import badges, contests, docs, heatmap, legacy, profile, rating, stats, summary, topics
+from routes.docs_shared import add_docs_headers
 
 # Configure only application logs. HTTP clients can include query strings in theirs.
 logger = logging.getLogger("gfg")
@@ -42,6 +43,7 @@ async def favicon():
     return Response(status_code=204)
 
 
+add_docs_headers(app)
 app.include_router(docs.docs_router)
 app.include_router(profile.router)
 app.include_router(stats.router)
