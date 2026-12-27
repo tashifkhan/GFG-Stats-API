@@ -8,7 +8,7 @@ import uuid
 from fastapi import HTTPException
 
 from core.cache import command, get_json, redis_enabled, set_json
-from core.runtime import once, state
+from core.runtime import defer, once, state
 
 RELEASE = "if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) end return 0"
 
@@ -18,6 +18,16 @@ def _serve_stale(cached):
     if current:
         current.meta["source"] = {"status": "stale", "updatedAt": cached.get("at")}
     return cached.get("data")
+
+
+async def _store(key, entry, ttl, owner):
+    """Write once the response is out. The entry outlives the 10s lease, so the
+    lease only has to be released when the write fails."""
+    async def write():
+        if not await set_json(key, entry, ttl) and owner:
+            await command("eval", RELEASE, 1, key + ":lease", owner)
+
+    await defer(write)
 
 
 async def source(key, producer, ttl=300, stale_ttl=3600):
@@ -50,7 +60,8 @@ async def source(key, producer, ttl=300, stale_ttl=3600):
                 return _serve_stale(cached)
             raise
         else:
-            await set_json(key, {"at": time.time(), "data": data}, stale_ttl)
+            await _store(key, {"at": time.time(), "data": data}, stale_ttl, owner if locked else None)
+            locked = None
             return data
         finally:
             if locked:

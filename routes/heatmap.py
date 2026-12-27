@@ -1,7 +1,7 @@
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse
 
-from models.canonical import make_envelope
+from models.canonical import envelope_response, make_envelope
 from services import canonical_mapper
 from services.heatmap import get_user_heatmap
 from services.heatmap_window import normalize_view, window_heatmap
@@ -33,7 +33,7 @@ async def get_submission_heatmap(
             year_n,
             available_years=available_years or None,
         )
-        return make_envelope(username, heatmap)
+        return envelope_response(make_envelope(username, heatmap))
     except HTTPException as e:
         return JSONResponse(
             status_code=e.status_code,

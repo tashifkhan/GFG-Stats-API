@@ -129,7 +129,7 @@ class RequestTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(settings, "response_timeout", 0.02), patch(
             "core.middleware.redis_enabled", return_value=True
-        ), patch("core.middleware.get_json", side_effect=stalled):
+        ), patch("core.middleware.get_json_many", side_effect=stalled):
             response = await self.request("/alice/profile")
         self.assertEqual(response.status_code, 504)
 
@@ -205,16 +205,14 @@ class OptionalDependencyTests(unittest.IsolatedAsyncioTestCase):
         async def stalled(*args, **kwargs):
             await asyncio.sleep(60)
 
-        fake_redis = SimpleNamespace(get=stalled, setex=stalled, ttl=stalled)
+        fake_redis = SimpleNamespace(get=stalled, setex=stalled, eval=stalled)
         with patch.object(cache, "get_redis", return_value=fake_redis), patch.object(
             cache, "REDIS_OPERATION_TIMEOUT", 0.02
         ):
             self.assertIsNone(await cache.get_json("private-cache-key"))
             await cache.set_json("private-cache-key", {"ok": True}, 60)
-        with patch.object(rate_limit, "get_redis", return_value=fake_redis), patch.object(
-            rate_limit, "RATE_LIMIT_TIMEOUT", 0.02
-        ):
-            result = await rate_limit.check_rate_limit("private-ip-key", 60, 60, "ip")
+            with patch.object(rate_limit, "_enabled", return_value=True):
+                result = await rate_limit.check_rate_limits([("private-ip-key", 60, "ip")], 60)
         self.assertTrue(result.allowed)
 
     async def test_cached_response_skips_upstreams(self):
@@ -223,7 +221,7 @@ class OptionalDependencyTests(unittest.IsolatedAsyncioTestCase):
             "status_code": 200, "headers": {"content-type": "application/json"},
         }
         with patch("core.middleware.redis_enabled", return_value=True), patch(
-            "core.middleware.get_json", new=AsyncMock(return_value=cached)
+            "core.middleware.get_json_many", new=AsyncMock(return_value=[cached, None])
         ), patch("routes.profile.get_detailed_user_data", new=AsyncMock()) as upstream:
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
                 response = await http.get("/alice/profile")

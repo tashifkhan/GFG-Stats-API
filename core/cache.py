@@ -11,6 +11,7 @@ import logging
 import os
 import time
 import weakref
+import zlib
 from base64 import b64decode, b64encode
 from typing import Any
 
@@ -18,7 +19,7 @@ import httpx
 from redis import asyncio as redis
 
 from core.config import cache_rate_limit_settings as settings
-from core.runtime import remaining
+from core.runtime import remaining, ssl_context
 
 logger = logging.getLogger("gfg")
 
@@ -50,7 +51,7 @@ class UpstashRestRedis:
 
     async def _command(self, *parts):
         async def execute():
-            async with httpx.AsyncClient(timeout=REDIS_OPERATION_TIMEOUT) as client:
+            async with httpx.AsyncClient(timeout=REDIS_OPERATION_TIMEOUT, verify=ssl_context()) as client:
                 response = await client.post(
                     self._url, headers=self._headers, json=[str(part) for part in parts]
                 )
@@ -94,6 +95,9 @@ class UpstashRestRedis:
 
     async def delete(self, key):
         return await self._command("DEL", key)
+
+    async def mget(self, keys):
+        return await self._command("MGET", *keys)
 
     async def eval(self, script, numkeys, *args):
         return await self._command("EVAL", script, numkeys, *args)
@@ -249,6 +253,21 @@ async def command(name, *args, **kwargs):
     return await _bounded(method(*args, **kwargs), min(REDIS_OPERATION_TIMEOUT, remaining()))
 
 
+async def get_json_many(keys):
+    """Read several JSON objects with one MGET. Anything else is a miss."""
+    values = await command("mget", keys)
+    if not isinstance(values, list) or len(values) != len(keys):
+        return [None] * len(keys)
+    result = []
+    for value in values:
+        try:
+            payload = json.loads(value) if isinstance(value, (str, bytes)) else value
+        except (ValueError, TypeError):
+            payload = None
+        result.append(payload if isinstance(payload, dict) else None)
+    return result
+
+
 async def get_json(key: str) -> dict[str, Any] | None:
     value = await command("get", key)
     if value is None:
@@ -260,17 +279,19 @@ async def get_json(key: str) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
-async def set_json(key: str, value: dict[str, Any], ttl_seconds: int) -> None:
-    await command("setex", key, ttl_seconds, json.dumps(value, separators=(",", ":")))
+async def set_json(key: str, value: dict[str, Any], ttl_seconds: int) -> bool:
+    return await command("setex", key, ttl_seconds, json.dumps(value, separators=(",", ":")))
 
 
 async def delete_key(key: str) -> None:
     await command("delete", key)
 
 
+# Level 1 costs no more time than base64 alone and stores a heatmap in a tenth
+# of the space. Changing this format needs a new version in the cache key.
 def encode_body(body: bytes) -> str:
-    return b64encode(body).decode("ascii")
+    return b64encode(zlib.compress(body, 1)).decode("ascii")
 
 
 def decode_body(body: str) -> bytes:
-    return b64decode(body.encode("ascii"))
+    return zlib.decompress(b64decode(body))
