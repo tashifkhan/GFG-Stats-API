@@ -333,7 +333,7 @@ def test_stale_source_fallback_is_not_stored(monkeypatch):
     monkeypatch.setattr(middleware, "check_rate_limits", allowed)
     monkeypatch.setattr(source_module, "redis_enabled", lambda: False)
     monkeypatch.setattr(source_module, "get_json", read)
-    monkeypatch.setattr(source_module, "set_json", write)
+    monkeypatch.setattr(source_module, "set_json_if_newer", write)
 
     app = FastAPI()
 
