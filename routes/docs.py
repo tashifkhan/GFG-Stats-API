@@ -9,6 +9,7 @@ from core.config import cache_rate_limit_settings as limits
 from routes.docs_shared import (
     Endpoint,
     Limits,
+    Param,
     Site,
     build_docs_router,
     heatmap_params,
@@ -176,6 +177,10 @@ SITE = Site(
         cdn_ttl=CDN_MAX_AGE_SECONDS,
     ),
     legacy_fields=True,
+    limits_note=(
+        "When Redis is reached only through Upstash's REST API, rate limits also need "
+        "`RATE_LIMIT_ENABLED=true`."
+    ),
     endpoints=(
         Endpoint(
             "/{username}",
@@ -220,7 +225,23 @@ SITE = Site(
                 "Problems solved per day with a level from 0 to 4, streaks, active days and yearly "
                 "totals."
             ),
-            query=heatmap_params(),
+            query=(
+                *heatmap_params(2000, 2100),
+                Param(
+                    "range",
+                    "string",
+                    "Deprecated name for `view`. It wins when both are set, and it also accepts `last365days`.",
+                    playground=False,
+                ),
+                Param(
+                    "month",
+                    "integer",
+                    "Deprecated. The API checks the range and then ignores the value.",
+                    minimum=1,
+                    maximum=12,
+                    playground=False,
+                ),
+            ),
             example=EXAMPLES["/{username}/heatmap"],
         ),
         Endpoint(
