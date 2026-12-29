@@ -204,6 +204,47 @@ def test_topics_that_time_out_are_marked_partial(monkeypatch):
     assert asyncio.run(run()) == {"topics": {"status": "partial"}}
 
 
+@pytest.mark.parametrize("reply, partial", [
+    ("timeout", True),
+    ((503, {}), True),
+    ((200, "not json"), True),
+    ((200, []), True),
+    ((404, {}), False),
+    ((200, {"results": {"tags": {"topic_tags": []}}}), False),
+    ((200, {"results": {"tags": None}}), False),
+])
+def test_a_failed_tag_lookup_is_marked_partial(monkeypatch, reply, partial):
+    import httpx
+
+    from services import topics
+
+    def handler(request):
+        if "/good/" in str(request.url):
+            return httpx.Response(200, json={"results": {"tags": {"topic_tags": ["Arrays"]}}})
+        if reply == "timeout":
+            raise httpx.ReadTimeout("slow", request=request)
+        status, body = reply
+        return httpx.Response(status, text=body) if isinstance(body, str) else httpx.Response(status, json=body)
+
+    monkeypatch.setattr(topics, "_TAG_CACHE", {})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            current = _request_state()
+            current.client = client
+            token = runtime.state.set(current)
+            try:
+                result = await topics.build_topic_analysis([{"slug": "good"}, {"slug": "other"}])
+            finally:
+                runtime.state.reset(token)
+            return [(item.topic, item.count) for item in result], current.meta
+
+    result, meta = asyncio.run(run())
+    assert result == [("Arrays", 1)]
+    assert meta == ({"topics": {"status": "partial"}} if partial else {})
+    assert ("other" in topics._TAG_CACHE) is not partial
+
+
 def test_large_envelopes_keep_the_same_json():
     import json
 
