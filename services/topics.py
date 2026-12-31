@@ -10,7 +10,7 @@ than extending the request past the platform's function limit.
 """
 
 import asyncio
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import httpx
 
@@ -43,6 +43,22 @@ def _mark_partial() -> None:
         current.meta["topics"] = {"status": "partial"}
 
 
+def _tags_from(payload: Any) -> Optional[List[str]]:
+    """The tag names, [] for a problem without tags, or None for a malformed reply."""
+    results = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(results, dict):
+        return None
+    tags = results.get("tags")
+    if tags is None:
+        return []
+    value = tags.get("topic_tags") if isinstance(tags, dict) else tags
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(tag, str) for tag in value):
+        return None
+    return value
+
+
 async def _fetch_topic_tags(slug: str) -> List[str]:
     """Return tags for one problem. Failures are transient and never cached."""
     if not slug:
@@ -72,14 +88,10 @@ async def _fetch_topic_tags(slug: str) -> List[str]:
     except ValueError:
         payload = None
 
-    results = payload.get("results") if isinstance(payload, dict) else None
-    if response.status_code == 200 and not isinstance(results, dict):
+    cleaned = [] if response.status_code == 404 else _tags_from(payload)
+    if cleaned is None:
         _mark_partial()
         return []
-    tags = results.get("tags") if isinstance(results, dict) else None
-    value = tags.get("topic_tags") if isinstance(tags, dict) else None
-    # A problem without tags is a valid answer, so it is kept too.
-    cleaned = [tag for tag in value if isinstance(tag, str)] if isinstance(value, list) else []
     if len(_TAG_CACHE) >= _TAG_CACHE_MAX:
         _TAG_CACHE.pop(next(iter(_TAG_CACHE)))  # oldest first
     _TAG_CACHE[slug] = cleaned
