@@ -69,10 +69,10 @@ def _app(*, budget: bool = False) -> FastAPI:
 def _patch_store(monkeypatch, *, cached=None):
     stored, ttls = {}, {}
     if cached is not None:
-        reads = AsyncMock(return_value=cached)
+        reads = AsyncMock(return_value=[cached, None])
     else:
-        async def read(key):
-            return stored.get(key)
+        async def read(keys):
+            return [stored.get(key) for key in keys]
         reads = AsyncMock(side_effect=read)
 
     async def write(key, value, ttl):
@@ -86,9 +86,9 @@ def _patch_store(monkeypatch, *, cached=None):
 
     limiter = AsyncMock(side_effect=allowed)
     monkeypatch.setattr(middleware, "redis_enabled", lambda: True)
-    monkeypatch.setattr(middleware, "get_json", reads)
+    monkeypatch.setattr(middleware, "get_json_many", reads)
     monkeypatch.setattr(middleware, "set_json", writes)
-    monkeypatch.setattr(middleware, "check_rate_limit", limiter)
+    monkeypatch.setattr(middleware, "check_rate_limits", limiter)
     return stored, ttls, reads, writes, limiter
 
 
@@ -194,7 +194,7 @@ def test_real_404_negative_hit_and_error_svg_are_no_store(monkeypatch):
     for response in (not_found, negative, svg):
         assert response.headers.get_list("cache-control") == ["no-store"]
         assert response.headers.get_list("cdn-cache-control") == ["no-store"]
-    assert not any(key.startswith("cache:v4:") for key in stored)
+    assert not any(key.startswith("cache:v5:") for key in stored)
 
 
 def test_rate_limited_response_sets_both_no_store_headers(monkeypatch):
@@ -210,7 +210,7 @@ def test_rate_limited_response_sets_both_no_store_headers(monkeypatch):
             reset_at=1,
         )
 
-    monkeypatch.setattr(middleware, "check_rate_limit", AsyncMock(side_effect=denied))
+    monkeypatch.setattr(middleware, "check_rate_limits", AsyncMock(side_effect=denied))
     with TestClient(_app()) as client:
         response = client.get("/alice/stats")
 
@@ -275,7 +275,7 @@ def test_static_and_playground_are_real_handles(monkeypatch):
     assert static.status_code == 200
     assert playground.status_code == 200
     assert len(ttls) == 2
-    buckets = [call.args[0] for call in limiter.await_args_list]
+    buckets = [key for call in limiter.await_args_list for key, _limit, _label in call.args[0]]
     assert "handle:gfg:static" in buckets
     assert "handle:gfg:playground" in buckets
 
@@ -304,7 +304,7 @@ def test_oversized_query_value_is_not_stored(monkeypatch):
         assert response.headers.get_list("cdn-cache-control") == ["no-store"]
     reads.assert_not_awaited()
     writes.assert_not_awaited()
-    assert limiter.await_count == 4
+    assert limiter.await_count == 2
 
 
 def test_stale_source_fallback_is_not_stored(monkeypatch):
@@ -325,12 +325,15 @@ def test_stale_source_fallback_is_not_stored(monkeypatch):
         return RateLimitResult(allowed=True)
 
     monkeypatch.setattr(middleware, "redis_enabled", lambda: True)
-    monkeypatch.setattr(middleware, "get_json", read)
+    async def read_many(keys):
+        return [await read(key) for key in keys]
+
+    monkeypatch.setattr(middleware, "get_json_many", read_many)
     monkeypatch.setattr(middleware, "set_json", write)
-    monkeypatch.setattr(middleware, "check_rate_limit", allowed)
+    monkeypatch.setattr(middleware, "check_rate_limits", allowed)
     monkeypatch.setattr(source_module, "redis_enabled", lambda: False)
     monkeypatch.setattr(source_module, "get_json", read)
-    monkeypatch.setattr(source_module, "set_json", write)
+    monkeypatch.setattr(source_module, "set_json_if_newer", write)
 
     app = FastAPI()
 
@@ -350,39 +353,15 @@ def test_stale_source_fallback_is_not_stored(monkeypatch):
     assert response.json()["stale"] is True
     assert response.headers.get_list("cache-control") == ["no-store"]
     assert response.headers.get_list("cdn-cache-control") == ["no-store"]
-    assert not any(key.startswith("cache:v4:") for key in stored)
+    assert not any(key.startswith("cache:v5:") for key in stored)
 
 
-def test_violations_reset_only_at_window_start(monkeypatch):
-    from core import rate_limit
+def test_violations_reset_only_at_window_start():
+    from core.rate_limit import RATE_SCRIPT
 
-    def run(count):
-        calls = []
-
-        class FakeRedis:
-            async def ttl(self, key):
-                return -2 if key.startswith("backoff:") else 59
-
-            async def incr(self, key):
-                calls.append(("incr", key))
-                return count if key.startswith("rl:") else 1
-
-            async def expire(self, key, ttl):
-                calls.append(("expire", key))
-
-            async def delete(self, key):
-                calls.append(("delete", key))
-
-        monkeypatch.setattr(rate_limit, "get_redis", lambda: FakeRedis())
-        monkeypatch.setattr(rate_limit, "_enabled", lambda: True)
-        result = asyncio.run(rate_limit.check_rate_limit("ip:gfg", 60, 60, "ip"))
-        assert result.allowed is True
-        return calls
-
-    first = run(1)
-    later = run(2)
-    assert ("delete", "violations:ip:gfg") in first
-    assert ("delete", "violations:ip:gfg") not in later
+    first_hit = RATE_SCRIPT.split("if count == 1 then", 1)[1].split(" end\n", 1)[0]
+    assert "redis.call('DEL', strikes)" in first_hit
+    assert RATE_SCRIPT.count("'DEL'") == 1
 
 
 def test_request_runtime_replaces_both_cache_headers_on_meta():

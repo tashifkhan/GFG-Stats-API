@@ -10,7 +10,7 @@ from starlette.responses import JSONResponse
 
 from config import settings
 from core.cache_control import _no_store
-from core.runtime import RequestState, state
+from core.runtime import RequestState, run_deferred, ssl_context, state
 
 logger = logging.getLogger("gfg")
 
@@ -62,9 +62,10 @@ class RequestDeadlineMiddleware:
             await send(message)
 
         async with httpx.AsyncClient(
-            timeout=min(CLIENT_TIMEOUT, timeout), follow_redirects=True
+            timeout=min(CLIENT_TIMEOUT, timeout), follow_redirects=True, verify=ssl_context()
         ) as client:
-            token = state.set(RequestState(deadline=started + timeout, client=client))
+            request_state = RequestState(deadline=started + timeout, client=client)
+            token = state.set(request_state)
             try:
                 await asyncio.wait_for(self.app(scope, receive, tracked_send), timeout=timeout)
             except asyncio.TimeoutError:
@@ -86,6 +87,7 @@ class RequestDeadlineMiddleware:
                 )
                 await response(scope, receive, tracked_send)
             finally:
+                await run_deferred(request_state)
                 state.reset(token)
                 logger.log(
                     logging.WARNING if status >= 500 else logging.INFO,

@@ -4,16 +4,44 @@ Every store call is bounded, so a stalled Redis degrades to "allowed" instead of
 consuming the function's lifetime.
 """
 
-import asyncio
 import os
 import time
 from dataclasses import dataclass
 
-from core.cache import command, get_redis as _cache_get_redis
+from core.cache import command
 from core.config import cache_rate_limit_settings as settings
 
-RATE_LIMIT_TIMEOUT = 0.5
-get_redis = _cache_get_redis
+# KEYS: backoff, counter and violations for each dimension, in order.
+# ARGV: window, backoff base, backoff max, then one limit per dimension.
+# Returns {allowed, seconds to wait, dimension index}. A blocked dimension
+# stops the script, so later buckets are never charged for a refused request.
+RATE_SCRIPT = """
+local window, base, cap = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3])
+local marks = {}
+for i = 1, #KEYS, 3 do marks[#marks+1] = KEYS[i] end
+marks = redis.call('MGET', unpack(marks))
+for i = 1, #KEYS / 3 do
+ local backoff, counter, strikes = KEYS[i*3-2], KEYS[i*3-1], KEYS[i*3]
+ if marks[i] then
+  local wait = redis.call('TTL', backoff)
+  if wait > 0 then return {0, wait, i-1} end
+ end
+ local count = redis.call('INCR', counter)
+ if count == 1 then
+  redis.call('EXPIRE', counter, window)
+  redis.call('DEL', strikes)
+ end
+ if count > tonumber(ARGV[3+i]) then
+  if redis.call('TTL', counter) < 0 then redis.call('EXPIRE', counter, window) end
+  local violations = redis.call('INCR', strikes)
+  redis.call('EXPIRE', strikes, cap)
+  local delay = math.max(1, math.floor(math.min(base * 2^math.min(violations-1, 20), cap)))
+  redis.call('SET', backoff, '1', 'EX', delay)
+  return {0, delay, i-1}
+ end
+end
+return {1, 0, 0}
+"""
 
 
 def _enabled() -> bool:
@@ -26,14 +54,6 @@ def _enabled() -> bool:
     )
 
 
-async def _bounded(awaitable, timeout: float | None = None):
-    limit = RATE_LIMIT_TIMEOUT if timeout is None else timeout
-    try:
-        return await asyncio.wait_for(awaitable, limit)
-    except Exception:
-        return None
-
-
 @dataclass
 class RateLimitResult:
     allowed: bool
@@ -44,60 +64,28 @@ class RateLimitResult:
     reset_at: int | None = None
 
 
-async def check_rate_limit(key: str, limit: int, window_seconds: int, label: str) -> RateLimitResult:
+async def check_rate_limits(dimensions, window_seconds):
+    """Check every (key, limit, label) in one store call, in order.
+
+    A missing, slow or unexpected reply allows the request.
+    """
     if not _enabled():
         return RateLimitResult(allowed=True)
-
-    patched_client = get_redis() if get_redis is not _cache_get_redis else None
-    if get_redis is not _cache_get_redis and patched_client is None:
-        return RateLimitResult(allowed=True)
-
-    async def _call(name: str, *args):
-        if patched_client is not None:
-            method = getattr(patched_client, name, None)
-            if method is None:
-                return None
-            return await _bounded(method(*args))
-        return await command(name, *args)
-
-    backoff_key = f"backoff:{key}"
-    violations_key = f"violations:{key}"
-    counter_key = f"rl:{key}"
-    now = int(time.time())
-
+    keys = [prefix + key for key, _, _ in dimensions for prefix in ("backoff:", "rl:", "violations:")]
+    result = await command(
+        "eval", RATE_SCRIPT, len(keys), *keys, window_seconds,
+        settings.rate_limit_backoff_base_seconds, settings.rate_limit_backoff_max_seconds,
+        *(limit for _, limit, _ in dimensions),
+    )
     try:
-        retry_after = await _call("ttl", backoff_key)
-        if isinstance(retry_after, int) and retry_after > 0:
-            return RateLimitResult(False, retry_after, label, limit, 0, now + retry_after)
-
-        count = await _call("incr", counter_key)
-        if not isinstance(count, int):
-            return RateLimitResult(allowed=True)
-        if count == 1:
-            await _call("expire", counter_key, window_seconds)
-            # A fresh window clears the old escalation. The extra DEL happens
-            # once per window, not on every allowed request.
-            await _call("delete", violations_key)
-
-        ttl = await _call("ttl", counter_key)
-        ttl = ttl if isinstance(ttl, int) else 0
-        reset_at = now + max(ttl, 0)
-        remaining = max(limit - count, 0)
-        if count <= limit:
-            return RateLimitResult(True, 0, label, limit, remaining, reset_at)
-
-        violations = await _call("incr", violations_key)
-        violations = violations if isinstance(violations, int) and violations > 0 else 1
-        await _call("expire", violations_key, settings.rate_limit_backoff_max_seconds)
-        backoff = min(
-            settings.rate_limit_backoff_base_seconds * (2 ** max(violations - 1, 0)),
-            settings.rate_limit_backoff_max_seconds,
-        )
-        await _call("setex", backoff_key, backoff, "1")
-        return RateLimitResult(False, backoff, label, limit, 0, now + backoff)
-    except Exception:
-        # Rate limiting must never take the API down.
+        allowed, wait, index = (int(value) for value in result)
+    except (TypeError, ValueError):
         return RateLimitResult(allowed=True)
+    if allowed:
+        return RateLimitResult(allowed=True)
+    _, limit, label = dimensions[index]
+    wait = max(1, wait)
+    return RateLimitResult(False, wait, label, limit, 0, int(time.time()) + wait)
 
 
 async def enforce_rate_limit():
