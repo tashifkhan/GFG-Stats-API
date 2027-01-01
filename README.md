@@ -151,25 +151,15 @@ Problem URLs in responses use the current `https://www.geeksforgeeks.org/problem
 
 ## API Documentation
 
-The API documentation is integrated with an interactive dashboard. Visit the root URL when the server is running:
+The service serves these pages on [gfg-stats.tashif.codes](https://gfg-stats.tashif.codes/):
 
-```
-GET /
-```
+- `/`: endpoints, parameters, example responses, the README card, rate limits and caching
+- `/playground`: run any endpoint in the browser
+- `/docs`, `/redoc` and `/openapi.json`: generated from the code, and marked `noindex`
+- `/robots.txt`, `/sitemap.xml` and `/llms.txt`: for crawlers and language models
 
-For standard API documentation interfaces, you can use:
-
-For Swagger UI documentation:
-
-```
-GET /docs
-```
-
-or
-
-```
-GET /api-docs
-```
+Edit the text in `routes/docs.py`. `routes/docs_shared.py`, `routes/docs_assets.py` and
+`tests/test_docs_seo.py` are byte-identical in every stats API repository.
 
 ## Error Handling
 
